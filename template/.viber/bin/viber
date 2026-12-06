@@ -25,11 +25,13 @@ state.md and index.md are generated; never hand-edit them.
   viber upgrade <project>... [--apply] [--force <path>] [--diff] [--allow-dirty]
                        bring projects to this checkout's template; a dry run unless --apply.
                        Run it from the checkout: python3 <viber>/template/.viber/bin/viber upgrade ...
+  viber skills derive|apply|enable|disable|check   the skill and plugin set this project needs, from its markers
   viber version        the template version this project was last upgraded to
 """
 import json
 import ast
 import contextlib
+import fnmatch
 import functools
 import hashlib
 import io
@@ -1439,6 +1441,7 @@ def _check(payload):
     index_warning = memory_index_warning()
     if index_warning:
         notes.append(index_warning)
+    notes.extend(skills_auto())
     notes.extend(missing_deps())
     notes.extend(stray_runtime())
     if notes:
@@ -1612,6 +1615,7 @@ def cmd_doctor(_args):
     index_warning = memory_index_warning()
     if index_warning:
         risk = risk + [index_warning]
+    risk = risk + ["skills: " + l for l in skills_check()]
     integrity = check_integrity()
 
     counts = {}
@@ -4770,6 +4774,731 @@ def cmd_version(_args):
     return 0
 
 
+# ---------- skills: the skill and plugin set a project needs ----------
+
+# Claude Code lists every enabled skill and plugin to every session and to every agent it
+# spawns, and the listing stops near 30,000 characters. A skill that never fits the work
+# costs tokens on each spawn. A skill that is missing when the work needs it costs more,
+# and nobody notices. So the set is derived from what the project is (its markers) and a
+# catalog, written as a complete map into .claude/settings.local.json, and the skills that
+# are off are listed with their SKILL.md paths, so nobody has to remember either.
+#
+# The catalog is data, not code, so this file names no skill. It is a JSON object:
+#   markers: extra path markers, {"name": {"exists": ["glob relative to the project"]}}
+#   groups:  {"name": {"skills": ["glob"], "plugins": ["plugin name"], "sync": true}}
+#   rules:   [{"if": "*" | "marker" | ["marker", "marker"], "groups": {"group": "on" | "name-only"}}]
+#   ignore:  globs of skill and plugin names that need no group
+# A group no rule turns on is off. A skill in several groups takes the highest mode.
+SKILLS_DIR = os.path.join(MEM, ".skills")
+SKILLS_STATE = os.path.join(SKILLS_DIR, "state.json")
+SKILLS_CATALOG_COPY = os.path.join(SKILLS_DIR, "catalog.json")
+SKILLS_OFF_LIST = os.path.join(SKILLS_DIR, "off.md")
+SKILLS_OVERRIDES = os.path.join(ROOT, ".viber", "skills.json")
+SKILLS_SETTINGS = os.path.join(ROOT, ".claude", "settings.local.json")
+SKILLS_ENGINE = 1
+SKILLS_MODES = ("off", "name-only", "on")
+SKILLS_SCAN_DEPTH = 2
+SKILLS_SCAN_SKIP = {"node_modules", "Pods", "build", "dist", "venv", "worktrees",
+                    "captures", "DerivedData"}
+SKILLS_BUILTIN_MARKERS = ("ios", "android", "godot", "flutter", "expo", "next", "vercel", "supabase")
+
+
+def _claude_home():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+
+def _skills_rank(mode):
+    return SKILLS_MODES.index(mode)
+
+
+def _skills_scan():
+    """Relative paths up to SKILLS_SCAN_DEPTH levels below the project. Hidden folders are
+    listed but not entered: the markers are in their names, never in what they hold."""
+    found, level = [], [""]
+    for depth in range(SKILLS_SCAN_DEPTH + 1):
+        below = []
+        for rel in level:
+            try:
+                with os.scandir(os.path.join(ROOT, rel)) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for e in entries:
+                path = os.path.join(rel, e.name) if rel else e.name
+                found.append(path)
+                if (depth < SKILLS_SCAN_DEPTH and not e.name.startswith(".")
+                        and e.name not in SKILLS_SCAN_SKIP and e.is_dir(follow_symlinks=False)):
+                    below.append(path)
+        level = below
+    return found
+
+
+def skills_markers(extra):
+    """The stacks this project shows. `extra` is the catalog's own path markers."""
+    paths = _skills_scan()
+    names = {os.path.basename(p) for p in paths}
+    deps = set()
+    for p in paths:
+        if os.path.basename(p) == "package.json":
+            try:
+                with open(os.path.join(ROOT, p), encoding="utf-8") as fh:
+                    pkg = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if isinstance(pkg, dict):
+                for key in ("dependencies", "devDependencies"):
+                    if isinstance(pkg.get(key), dict):
+                        deps |= set(pkg[key])
+    found = set()
+    if any(p.endswith(".xcodeproj") for p in paths) or names & {"project.yml", "Package.swift", "ios"}:
+        found.add("ios")
+    if names & {"android", "build.gradle", "build.gradle.kts"}:
+        found.add("android")
+    if "project.godot" in names:
+        found.add("godot")
+    if "pubspec.yaml" in names:
+        found.add("flutter")
+    if deps & {"expo", "react-native"}:
+        found.add("expo")
+    if "next" in deps:
+        found.add("next")
+    if "next" in deps or names & {"vercel.json", ".vercel"}:
+        found.add("vercel")
+    if "supabase" in names or any(d.startswith("@supabase/") for d in deps):
+        found.add("supabase")
+    # Flutter and Expo ship to both stores whether or not the native folders exist yet.
+    if found & {"flutter", "expo"}:
+        found |= {"ios", "android"}
+    for name, spec in extra.items():
+        if any(fnmatch.fnmatch(p, pat) for pat in spec["exists"] for p in paths):
+            found.add(name)
+    return sorted(found)
+
+
+def skills_inventory():
+    """Every skill Claude Code could list here. Returns (entries, plugins): entries carry a
+    name, a source (personal, synced, plugin, project), the SKILL.md path and the plugin id;
+    plugins maps a plugin name to its id. Only names and paths are read."""
+    home = _claude_home()
+    entries, plugins = [], {}
+
+    def add(name, source, path, plugin=None):
+        entries.append({"name": name, "source": source, "path": path, "plugin": plugin})
+
+    def folders(base):
+        try:
+            return sorted(d for d in os.listdir(base) if not d.startswith("."))
+        except OSError:
+            return []
+
+    base = os.path.join(home, "skills")
+    for d in folders(base):
+        if d != "synced" and os.path.isfile(os.path.join(base, d, "SKILL.md")):
+            add(d, "personal", os.path.join(base, d, "SKILL.md"))
+    seen = set()
+    for batch in folders(os.path.join(base, "synced")):
+        for d in folders(os.path.join(base, "synced", batch)):
+            path = os.path.join(base, "synced", batch, d, "SKILL.md")
+            if "anthropic-skills:" + d not in seen and os.path.isfile(path):
+                seen.add("anthropic-skills:" + d)
+                add("anthropic-skills:" + d, "synced", path)
+    try:
+        with open(os.path.join(home, "plugins", "installed_plugins.json"), encoding="utf-8") as fh:
+            installed = json.load(fh).get("plugins", {})
+    except (OSError, ValueError, AttributeError):
+        installed = {}
+    for pid in sorted(installed):
+        pname = pid.split("@")[0]
+        plugins[pname] = pid
+        try:
+            root = installed[pid][0]["installPath"]
+        except (IndexError, KeyError, TypeError):
+            continue
+        for d in folders(os.path.join(root, "skills")):
+            path = os.path.join(root, "skills", d, "SKILL.md")
+            if os.path.isfile(path):
+                add(pname + ":" + d, "plugin", path, pname)
+        try:
+            commands = sorted(os.listdir(os.path.join(root, "commands")))
+        except OSError:
+            commands = []
+        for c in commands:
+            if c.endswith(".md") and not c.startswith("_"):
+                add(pname + ":" + c[:-3], "plugin", os.path.join(root, "commands", c), pname)
+    for d in folders(os.path.join(ROOT, ".claude", "skills")):
+        path = os.path.join(ROOT, ".claude", "skills", d, "SKILL.md")
+        if os.path.isfile(path):
+            add(d, "project", path)
+    return entries, plugins
+
+
+def _skills_all_or_nothing(group):
+    """A plugin or the synced skills switch as a whole, so name-only has no meaning for them."""
+    return bool(group.get("plugins") or group.get("sync"))
+
+
+def skills_catalog_parse(text):
+    """The catalog as a dict. A bad catalog raises ValueError naming the first fault, so a
+    typo never silently turns a group off."""
+    try:
+        cat = json.loads(text)
+    except ValueError as e:
+        raise ValueError("not valid JSON (%s)" % e)
+    if not isinstance(cat, dict):
+        raise ValueError("the top level must be an object")
+    cat.setdefault("markers", {})
+    cat.setdefault("groups", {})
+    cat.setdefault("rules", [])
+    cat.setdefault("ignore", [])
+    for key, kind in (("markers", dict), ("groups", dict), ("rules", list)):
+        if not isinstance(cat[key], kind):
+            raise ValueError("%s must be %s" % (key, "an object" if kind is dict else "a list"))
+    for name, spec in cat["markers"].items():
+        if name in SKILLS_BUILTIN_MARKERS:
+            raise ValueError("marker '%s' is built in and cannot be redefined" % name)
+        if not (isinstance(spec, dict) and isinstance(spec.get("exists"), list) and spec["exists"]
+                and all(isinstance(x, str) for x in spec["exists"])):
+            raise ValueError("marker '%s' needs a non-empty \"exists\" list of strings" % name)
+    known = set(SKILLS_BUILTIN_MARKERS) | set(cat["markers"])
+    for name, spec in cat["groups"].items():
+        if not isinstance(spec, dict):
+            raise ValueError("group '%s' must be an object" % name)
+        for key in ("skills", "plugins"):
+            items = spec.get(key, [])
+            if not (isinstance(items, list) and all(isinstance(x, str) for x in items)):
+                raise ValueError("group '%s': %s must be a list of strings" % (name, key))
+        if not isinstance(spec.get("sync", False), bool):
+            raise ValueError("group '%s': sync must be true or false" % name)
+    if not (isinstance(cat["ignore"], list) and all(isinstance(x, str) for x in cat["ignore"])):
+        raise ValueError("ignore must be a list of strings")
+    for i, rule in enumerate(cat["rules"]):
+        cond = rule.get("if") if isinstance(rule, dict) else None
+        conds = [cond] if isinstance(cond, str) else cond
+        if not (isinstance(conds, list) and conds and all(isinstance(c, str) for c in conds)):
+            raise ValueError("rule %d needs \"if\": \"*\", a marker or a list of markers" % i)
+        for c in conds:
+            if c != "*" and c not in known:
+                raise ValueError("rule %d names the unknown marker '%s'" % (i, c))
+        if not isinstance(rule.get("groups"), dict):
+            raise ValueError("rule %d needs a \"groups\" object" % i)
+        for g, mode in rule["groups"].items():
+            if g not in cat["groups"]:
+                raise ValueError("rule %d names the unknown group '%s'" % (i, g))
+            if mode not in ("on", "name-only"):
+                raise ValueError("rule %d: mode of '%s' must be on or name-only, got '%s'" % (i, g, mode))
+            if mode == "name-only" and _skills_all_or_nothing(cat["groups"][g]):
+                raise ValueError("rule %d: group '%s' holds a plugin or synced skills, which are "
+                                 "either on or off and cannot be name-only" % (i, g))
+    return cat
+
+
+def _skills_state():
+    try:
+        with open(SKILLS_STATE, encoding="utf-8") as fh:
+            state = json.load(fh)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def skills_catalog(arg=None):
+    """(catalog, text, source) or None when this project has no catalog at all. The order is
+    the --catalog argument, VIBER_SKILLS_CATALOG, the source path recorded at the last apply
+    while that file still exists, then the copy kept in the project. The copy is why a
+    session finds its catalog without relay."""
+    candidates = [arg, os.environ.get("VIBER_SKILLS_CATALOG"), _skills_state().get("catalog_source"),
+                  SKILLS_CATALOG_COPY]
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        source = None if path == SKILLS_CATALOG_COPY else os.path.abspath(path)
+        try:
+            return skills_catalog_parse(text), text, source
+        except ValueError as e:
+            raise ValueError("catalog %s is invalid: %s" % (path, e))
+    return None
+
+
+def _skills_overrides_file():
+    """The whole committed .viber/skills.json, so a write can keep any key it does not own."""
+    try:
+        with open(SKILLS_OVERRIDES, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError:
+        return {}
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError("%s is not valid JSON with an \"overrides\" object" % SKILLS_OVERRIDES)
+    return data
+
+
+def skills_overrides():
+    """{group: {"mode", "reason"}} from the committed .viber/skills.json."""
+    data = _skills_overrides_file().get("overrides", {})
+    return data if isinstance(data, dict) else {}
+
+
+def _skills_cond_text(cond):
+    if cond == "*":
+        return "always"
+    return " or ".join(cond) if isinstance(cond, list) else cond
+
+
+def skills_derive(cat, markers, overrides, entries, plugins, force_on=()):
+    """The derived set and the rule behind each group. force_on turns groups on for one run."""
+    groups = {}
+    for g in cat["groups"]:
+        mode, why = "off", "no rule turns it on"
+        for rule in cat["rules"]:
+            conds = [rule["if"]] if isinstance(rule["if"], str) else rule["if"]
+            if g in rule["groups"] and any(c == "*" or c in markers for c in conds):
+                if _skills_rank(rule["groups"][g]) > _skills_rank(mode):
+                    mode, why = rule["groups"][g], "rule: if %s" % _skills_cond_text(rule["if"])
+                elif rule["groups"][g] == mode:
+                    why += "; if %s" % _skills_cond_text(rule["if"])
+        ov = overrides.get(g)
+        if isinstance(ov, dict) and ov.get("mode") in SKILLS_MODES:
+            mode, why = ov["mode"], "override: %s (%s)" % (ov["mode"], ov.get("reason", "no reason"))
+        if g in force_on:
+            mode, why = "on", "forced on for this run"
+        groups[g] = {"mode": mode, "why": why}
+
+    def member_of(entry):
+        out = []
+        for g, spec in cat["groups"].items():
+            if (any(fnmatch.fnmatch(entry["name"], pat) for pat in spec.get("skills", []))
+                    or (entry["plugin"] and entry["plugin"] in spec.get("plugins", []))
+                    or (spec.get("sync") and entry["source"] == "synced")):
+                out.append(g)
+        return out
+
+    grouped, ungrouped = [], []
+    for e in entries:
+        gs = member_of(e)
+        if gs:
+            mode = max((groups[g]["mode"] for g in gs), key=_skills_rank)
+            grouped.append(dict(e, groups=gs, mode=mode))
+        elif e["source"] != "project" and not any(
+                fnmatch.fnmatch(n, pat) for n in (e["name"], e["plugin"] or "") for pat in cat["ignore"]):
+            ungrouped.append(e)
+
+    settings = {"skillOverrides": {e["name"]: e["mode"] for e in grouped
+                                   if e["source"] in ("personal", "project")},
+                "enabledPlugins": {}}
+    for pname, pid in plugins.items():
+        owners = [g for g, spec in cat["groups"].items() if pname in spec.get("plugins", [])]
+        if owners:
+            settings["enabledPlugins"][pid] = any(groups[g]["mode"] != "off" for g in owners)
+    sync = [g for g, spec in cat["groups"].items() if spec.get("sync")]
+    if sync:
+        settings["syncClaudeAiSkills"] = any(groups[g]["mode"] != "off" for g in sync)
+    ungrouped_names = sorted({e["plugin"] + ":*" if e["plugin"] else e["name"] for e in ungrouped})
+    return {"markers": markers, "groups": groups, "entries": grouped,
+            "ungrouped": ungrouped_names, "settings": settings}
+
+
+def _skills_hash(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def skills_fingerprint(markers, catalog_text, overrides, entries, plugins):
+    """Everything the derived set depends on. Equal fingerprints mean the same derivation."""
+    return _skills_hash({"engine": SKILLS_ENGINE, "markers": markers,
+                         "catalog": _skills_hash(catalog_text), "overrides": overrides,
+                         "entries": sorted((e["source"], e["name"]) for e in entries),
+                         "plugins": sorted(plugins.values())})
+
+
+class SkillsSettingsError(ValueError):
+    """The project's settings file cannot be merged safely. Viber leaves it untouched."""
+
+
+def _skills_read_settings():
+    try:
+        with open(SKILLS_SETTINGS, encoding="utf-8") as fh:
+            cur = json.load(fh)
+    except OSError:
+        return {}
+    except ValueError:
+        raise SkillsSettingsError("%s is not valid JSON, so it was left alone" % SKILLS_SETTINGS)
+    if not isinstance(cur, dict):
+        raise SkillsSettingsError("%s must hold a JSON object, so it was left alone" % SKILLS_SETTINGS)
+    for key in ("skillOverrides", "enabledPlugins"):
+        if key in cur and not isinstance(cur[key], dict):
+            raise SkillsSettingsError("%s: \"%s\" must be an object, so the file was left alone"
+                                      % (SKILLS_SETTINGS, key))
+    return cur
+
+
+def _skills_managed(cur, written):
+    """The part of the settings viber owns, for the hand-edit check."""
+    view = {k: {n: (cur.get(k) or {}).get(n) for n in sorted(written.get(k, []))}
+            for k in ("skillOverrides", "enabledPlugins")}
+    view["syncClaudeAiSkills"] = cur.get("syncClaudeAiSkills") if written.get("syncClaudeAiSkills") else None
+    return view
+
+
+def _skills_hand_edits(cur, state):
+    """The managed values that differ from what the last apply wrote, as {key: {name: value}}.
+    A value of None means the key was removed by hand. Empty when the state has no applied
+    view, which is the case before the first apply."""
+    view = state.get("applied_view")
+    if not isinstance(view, dict):
+        return {}
+    now = _skills_managed(cur, state.get("written", {}))
+    edits = {}
+    for key in ("skillOverrides", "enabledPlugins"):
+        diff = {n: v for n, v in now[key].items() if v != (view.get(key) or {}).get(n)}
+        if diff:
+            edits[key] = diff
+    if now["syncClaudeAiSkills"] != view.get("syncClaudeAiSkills"):
+        edits["syncClaudeAiSkills"] = now["syncClaudeAiSkills"]
+    return edits
+
+
+def skills_write_settings(settings, prior_written, keep=None):
+    """Write the three keys into .claude/settings.local.json and keep every other key. A key
+    an earlier apply wrote and this one no longer does is removed; a key somebody added by
+    hand stays. keep holds hand edits to put back over the derived values. Returns what was
+    written and the managed view without the kept edits, so a kept edit still reads as an
+    edit at the next check."""
+    cur = _skills_read_settings()
+    for key in ("skillOverrides", "enabledPlugins"):
+        merged = dict(cur.get(key) or {})
+        for name in prior_written.get(key, []):
+            merged.pop(name, None)
+        merged.update(settings[key])
+        cur[key] = merged
+    if "syncClaudeAiSkills" in settings:
+        cur["syncClaudeAiSkills"] = settings["syncClaudeAiSkills"]
+    elif prior_written.get("syncClaudeAiSkills"):
+        cur.pop("syncClaudeAiSkills", None)
+    written = {"skillOverrides": sorted(settings["skillOverrides"]),
+               "enabledPlugins": sorted(settings["enabledPlugins"]),
+               "syncClaudeAiSkills": "syncClaudeAiSkills" in settings}
+    view = _skills_managed(cur, written)
+    for key, edits in (keep or {}).items():
+        if key == "syncClaudeAiSkills":
+            if edits is None:
+                cur.pop(key, None)
+            else:
+                cur[key] = edits
+            continue
+        for name, value in edits.items():
+            if value is None:
+                cur[key].pop(name, None)
+            else:
+                cur[key][name] = value
+    text = json.dumps(cur, indent=2, ensure_ascii=False) + "\n"
+    os.makedirs(os.path.dirname(SKILLS_SETTINGS), exist_ok=True)
+    try:
+        with open(SKILLS_SETTINGS, encoding="utf-8") as fh:
+            same = fh.read() == text
+    except OSError:
+        same = False
+    if not same:
+        with open(SKILLS_SETTINGS + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(SKILLS_SETTINGS + ".tmp", SKILLS_SETTINGS)
+    return written, view
+
+
+def _skills_description(path):
+    """One line from the SKILL.md front matter, cut at 160 characters."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(6000)
+    except OSError:
+        return ""
+    m = re.match(r"^---\s*\n(.*?)\n---", head, re.S)
+    lines = (m.group(1) if m else head).split("\n")
+    text, taking = "", False
+    for line in lines:
+        key = re.match(r"^description:\s*(.*)$", line)
+        if key:
+            taking, text = True, key.group(1).strip().lstrip(">|-").strip()
+        elif taking and re.match(r"^\s+\S", line):
+            text += " " + line.strip()
+        elif taking:
+            break
+    text = re.sub(r"\s+", " ", text).strip().strip("\"'")
+    if not text and path.endswith(".md") and os.path.basename(path) != "SKILL.md":
+        text = next((l.strip() for l in head.split("\n") if l.strip() and not l.startswith(("#", "---"))), "")
+    return text if len(text) <= 160 else text[:157].rstrip() + "..."
+
+
+def skills_off_list(result):
+    """Markdown of every skill that is off or name-only, with the path to read it by."""
+    off = [e for e in result["entries"] if e["mode"] == "off" or (e["mode"] == "name-only")]
+    lines = ["# Skills that are not fully on in this project", "",
+             "Generated by `viber skills apply`. Do not edit. Markers: %s." % (", ".join(result["markers"]) or "none"), "",
+             "A skill here may still fit the task. Read its SKILL.md by the path shown: that works "
+             "at once, in this session. To turn a group on for the next session, run "
+             "`python3 .viber/bin/viber skills enable <group> --reason \"<why>\"`.", ""]
+    for title, mode in (("Off", "off"), ("Name only (listed without its description)", "name-only")):
+        rows = [e for e in off if e["mode"] == mode]
+        lines += ["## %s (%d)" % (title, len(rows)), ""]
+        for e in sorted(rows, key=lambda x: (x["groups"][0], x["name"])):
+            lines.append("- `%s` [group %s] %s" % (e["name"], ", ".join(e["groups"]), e["path"]))
+            desc = _skills_description(e["path"])
+            if desc:
+                lines.append("  %s" % desc)
+        lines.append("")
+    lines += ["## Groups", ""]
+    for g, info in sorted(result["groups"].items()):
+        lines.append("- %s: %s (%s)" % (g, info["mode"], info["why"]))
+    return "\n".join(lines) + "\n"
+
+
+def _skills_write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def skills_plan(catalog_arg=None, force_on=()):
+    """Everything an apply or a derive needs, or None when there is no catalog."""
+    found = skills_catalog(catalog_arg)
+    if not found:
+        return None
+    cat, text, source = found
+    entries, plugins = skills_inventory()
+    markers = skills_markers(cat["markers"])
+    overrides = skills_overrides()
+    unknown = [g for g in force_on if g not in cat["groups"]]
+    if unknown:
+        raise ValueError("unknown group %s. Known groups: %s"
+                         % (", ".join("'%s'" % g for g in unknown), ", ".join(sorted(cat["groups"]))))
+    result = skills_derive(cat, markers, overrides, entries, plugins, force_on)
+    return {"cat": cat, "text": text, "source": source, "result": result, "plugins": plugins,
+            "fingerprint": skills_fingerprint(markers, text, overrides, entries, plugins)}
+
+
+def skills_apply(catalog_arg=None, keep=None):
+    """Derive and write the settings, the off list and the state. Returns (plan, changed).
+    keep is the hand edits to preserve; an explicit apply passes none and restores them."""
+    plan = skills_plan(catalog_arg)
+    if plan is None:
+        raise ValueError("no catalog: pass --catalog <path> or set VIBER_SKILLS_CATALOG")
+    state = _skills_state()
+    written, view = skills_write_settings(plan["result"]["settings"], state.get("written", {}), keep)
+    applied_hash = _skills_hash(view)
+    _skills_write(SKILLS_OFF_LIST, skills_off_list(plan["result"]))
+    _skills_write(SKILLS_CATALOG_COPY, plan["text"])
+    ignore = os.path.join(SKILLS_DIR, ".gitignore")
+    if not os.path.exists(ignore):
+        _skills_write(ignore, "*\n")
+    source = plan["source"] or state.get("catalog_source")
+    changed = (state.get("applied_hash") != applied_hash
+               or state.get("ungrouped") != plan["result"]["ungrouped"])
+    _skills_write(SKILLS_STATE, json.dumps(
+        {"engine": SKILLS_ENGINE, "fingerprint": plan["fingerprint"], "catalog_source": source,
+         "applied_hash": applied_hash, "applied_view": view, "written": written, "markers": plan["result"]["markers"],
+         "ungrouped": plan["result"]["ungrouped"],
+         "applied_at": datetime.now().isoformat(timespec="seconds")}, indent=1) + "\n")
+    return plan, changed
+
+
+def _skills_summary(plan):
+    groups = plan["result"]["groups"]
+    by_mode = lambda m: sorted(g for g, i in groups.items() if i["mode"] == m)
+    lines = ["skills re-derived for markers [%s]: on %s; name-only %s; off %s."
+             % (", ".join(plan["result"]["markers"]) or "none", ", ".join(by_mode("on")) or "none",
+                ", ".join(by_mode("name-only")) or "none", ", ".join(by_mode("off")) or "none"),
+             "This loads from the next session or spawn. Read a skill that is off by the path in %s."
+             % SKILLS_OFF_LIST]
+    if plan["result"]["ungrouped"]:
+        lines.append("In no group, so still on: %s. Add them to the catalog or to its ignore list."
+                     % ", ".join(plan["result"]["ungrouped"]))
+    return lines
+
+
+def skills_check():
+    """Drift lines, read only. Empty when there is no catalog or everything is in step. Never
+    raises: doctor calls this, and one unreadable file must not hide every other finding."""
+    try:
+        return _skills_drift()
+    except ValueError as e:
+        return [str(e)]
+    except Exception as e:
+        return ["skills could not be checked: %s" % e]
+
+
+def _skills_drift():
+    plan = skills_plan()
+    if plan is None:
+        return []
+    state = _skills_state()
+    out = []
+    if not state:
+        out.append("skills were never applied here: run `viber skills apply`.")
+    elif state.get("fingerprint") != plan["fingerprint"]:
+        out.append("the markers, catalog, overrides or installed skills changed since the last "
+                   "apply: run `viber skills apply`.")
+    if state:
+        try:
+            cur = _skills_read_settings()
+        except ValueError as e:
+            return out + [str(e)]
+        if _skills_hash(_skills_managed(cur, state.get("written", {}))) != state.get("applied_hash"):
+            out.append("%s was edited by hand in a key viber writes: `viber skills apply` "
+                       "restores it." % SKILLS_SETTINGS)
+    if plan["result"]["ungrouped"]:
+        out.append("skills in no group (still on): %s." % ", ".join(plan["result"]["ungrouped"]))
+    return out
+
+
+def skills_auto():
+    """The check hook. Re-applies when the fingerprint changed and says so once. Silent when
+    nothing changed and when there is no catalog. Never raises: this runs inside check, and a
+    fault here would hide every other check note on every prompt."""
+    try:
+        plan = skills_plan()
+        if plan is None:
+            return []
+        state = _skills_state()
+        cur = _skills_read_settings()
+        edits = {}
+        if state.get("fingerprint") == plan["fingerprint"]:
+            if cur:
+                seen = _skills_hash(_skills_managed(cur, state.get("written", {})))
+                if seen == state.get("applied_hash"):
+                    return []
+                # One warning per distinct edit, or the same line would repeat on every prompt.
+                if state.get("warned_hash") == seen:
+                    return []
+                state["warned_hash"] = seen
+                _skills_write(SKILLS_STATE, json.dumps(state, indent=1) + "\n")
+                return ["skills: %s was edited by hand in a key viber writes. `viber skills apply` "
+                        "restores it, or keep the edit as a committed override with `viber skills "
+                        "enable|disable <group> --reason \"...\"`." % SKILLS_SETTINGS]
+        else:
+            # A hand edit and a changed fingerprint in the same prompt: re-derive around the edit.
+            edits = _skills_hand_edits(cur, state)
+        plan, changed = skills_apply(keep=edits)
+        lines = _skills_summary(plan) if changed or not state else []
+        if edits:
+            state = _skills_state()
+            state["warned_hash"] = _skills_hash(_skills_managed(_skills_read_settings(), state["written"]))
+            _skills_write(SKILLS_STATE, json.dumps(state, indent=1) + "\n")
+            names = sorted(n for k, v in edits.items() if isinstance(v, dict) for n in v) or sorted(edits)
+            lines.append("skills: hand edits in %s were kept while the set was re-derived (%s). "
+                         "`viber skills apply` restores the derived values, or keep an edit as a "
+                         "committed override with `viber skills enable|disable <group> --reason "
+                         "\"...\"`." % (SKILLS_SETTINGS, ", ".join(names[:6])))
+        return lines
+    except Exception as e:
+        return ["skills: %s" % e]
+
+
+def _skills_parse(args, flags=(), valued=()):
+    """(positional, options) for the skills subcommands. An unknown option is refused."""
+    pos, opts, i = [], {}, 0
+    while i < len(args):
+        a = args[i]
+        if a in flags:
+            opts[a[2:]] = True
+        elif a in valued and i + 1 < len(args):
+            opts[a[2:]] = args[i + 1]
+            i += 1
+        elif a.startswith("--"):
+            die("unknown or incomplete option %s" % a)
+        else:
+            pos.append(a)
+        i += 1
+    return pos, opts
+
+
+def cmd_skills(args):
+    usage = ("usage: viber skills derive [--catalog PATH] [--with a,b] [--json]\n"
+             "       viber skills apply [--catalog PATH]\n"
+             "       viber skills enable|disable <group> --reason \"<why>\" [--mode on|name-only]\n"
+             "       viber skills check")
+    if not args:
+        die(usage)
+    sub, rest = args[0], args[1:]
+    if sub == "derive":
+        _pos, opts = _skills_parse(rest, ("--json",), ("--catalog", "--with"))
+        force = [g.lstrip("+") for g in opts.get("with", "").split(",") if g.strip("+ ")]
+        try:
+            plan = skills_plan(opts.get("catalog"), force)
+        except ValueError as e:
+            print("refused: %s" % e)
+            return 2
+        if plan is None:
+            print("no catalog: pass --catalog <path> or set VIBER_SKILLS_CATALOG")
+            return 1
+        res = plan["result"]
+        if "json" in opts:
+            print(json.dumps({"markers": res["markers"], "groups": res["groups"],
+                              "settings": res["settings"], "ungrouped": res["ungrouped"]}, indent=1))
+            return 0
+        print("markers: %s" % (", ".join(res["markers"]) or "none"))
+        for g, info in sorted(res["groups"].items()):
+            members = sorted(e["name"] for e in res["entries"] if g in e["groups"])
+            print("\n%s: %s  <- %s" % (g, info["mode"], info["why"]))
+            for name in members:
+                print("  %s" % name)
+        if res["ungrouped"]:
+            print("\nin no group (stay on): %s" % ", ".join(res["ungrouped"]))
+        return 0
+    if sub == "apply":
+        _pos, opts = _skills_parse(rest, (), ("--catalog",))
+        try:
+            plan, changed = skills_apply(opts.get("catalog"))
+        except SkillsSettingsError as e:
+            # Its own exit code: the catalog is fine, the project file is not, and relay spawns anyway.
+            print("warning: %s. Nothing was written." % e)
+            return 3
+        except ValueError as e:
+            print("refused: %s" % e)
+            return 1
+        print("\n".join(_skills_summary(plan)) if changed else "skills already in step; nothing changed.")
+        return 0
+    if sub in ("enable", "disable"):
+        pos, opts = _skills_parse(rest, (), ("--reason", "--mode"))
+        if len(pos) != 1 or not opts.get("reason", "").strip():
+            die("%s needs one group and --reason \"<why>\"" % sub)
+        mode = "off" if sub == "disable" else opts.get("mode", "on")
+        if (sub == "disable" and "mode" in opts) or (sub == "enable" and mode not in ("on", "name-only")):
+            die("--mode must be on or name-only for enable, and disable takes no --mode")
+        try:
+            found = skills_catalog()
+            if not found:
+                die("no catalog here: run `viber skills apply --catalog <path>` first")
+            if pos[0] not in found[0]["groups"]:
+                die("unknown group '%s'. Known groups: %s" % (pos[0], ", ".join(sorted(found[0]["groups"]))))
+            if mode == "name-only" and _skills_all_or_nothing(found[0]["groups"][pos[0]]):
+                die("group '%s' holds a plugin or synced skills, which are either on or off and "
+                    "cannot be name-only" % pos[0])
+            data = _skills_overrides_file()
+            data["overrides"] = skills_overrides()
+        except ValueError as e:
+            die(str(e))
+        data["overrides"][pos[0]] = {"mode": mode, "reason": opts["reason"].strip()}
+        _skills_write(SKILLS_OVERRIDES, json.dumps(data, indent=2, sort_keys=True) + "\n")
+        try:
+            plan, _changed = skills_apply()
+        except SkillsSettingsError as e:
+            print("override saved. %s. Nothing was written to the settings." % e)
+            return 3
+        except ValueError as e:
+            print("override saved, apply refused: %s" % e)
+            return 1
+        print("%s %s (%s). Committed override in .viber/skills.json; commit it." % (sub, pos[0], mode))
+        print("\n".join(_skills_summary(plan)))
+        return 0
+    if sub == "check":
+        lines = skills_check()
+        print("\n".join(lines) if lines else "skills in step.")
+        return 1 if lines else 0
+    die(usage)
+
+
 COMMANDS = {"new": cmd_new, "set": cmd_set, "list": cmd_list, "show": cmd_show,
             "fact": cmd_fact,
             "state": cmd_state, "index": cmd_index, "check": cmd_check, "init": cmd_init,
@@ -4777,7 +5506,8 @@ COMMANDS = {"new": cmd_new, "set": cmd_set, "list": cmd_list, "show": cmd_show,
             "trigger": cmd_trigger, "lessons": cmd_lessons, "finding": cmd_finding,
             "graph": cmd_graph, "guard": cmd_guard,
             "recompact": cmd_recompact, "handoff": cmd_handoff, "compactions": cmd_compactions,
-            "upgrade": cmd_upgrade, "version": cmd_version, "route": cmd_route}
+            "upgrade": cmd_upgrade, "version": cmd_version, "route": cmd_route,
+            "skills": cmd_skills}
 
 
 def main():

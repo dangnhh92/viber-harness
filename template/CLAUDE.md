@@ -15,6 +15,7 @@ Read the file named here before the work it covers. Its rules bind as if written
 | `.claude/skills/device-testing` | before writing or running any UI test, capture or walkthrough on a real phone, simulator, emulator or browser; name it in the plan for `runner` |
 | `.claude/skills/iap-entitlement` | before building, changing, reviewing or briefing code that sells, grants, restores or revokes a purchase or subscription |
 | `.claude/skills/writing-copy` | before writing published prose: blog posts, store or marketing copy, app descriptions |
+| `.viber/memory/.skills/off.md` | before you choose how to do a task, before you brief an agent, and when the project's scope changes: it lists every skill that is off or name-only here, with the path to read it by. A skill listed there may be the right one |
 
 ## 1. Roles
 

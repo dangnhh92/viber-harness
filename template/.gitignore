@@ -26,6 +26,7 @@ build/
 .viber/hook.log
 
 # machine local, not shared
+.claude/settings.local.json
 .viber/memory/.last-env-check
 .viber/memory/.tree
 
