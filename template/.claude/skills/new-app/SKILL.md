@@ -70,6 +70,9 @@ All under `references/` next to this file. Read the file before the work it cove
 Copy this block into the response and tick each item. Any unticked item blocks the submission. "If" items apply only when the app has that feature.
 
 ```
+Open findings
+- [ ] 0. `python3 .viber/bin/viber list --tag finding --status open,doing` shows no finding on the shipped code, or the owner was shown each one by name
+
 Identity and store
 - [ ] 1. Name and subtitle each 30 characters or fewer, copied from ASO.md
 - [ ] 2. Store locales exactly the owner-approved set (en-US by default); metadata dry run shows zero deletes
