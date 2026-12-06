@@ -30,4 +30,5 @@ build/
 .viber/memory/.tree
 
 .viber/memory/.ids/
+.viber/memory/.hookcache/
 .viber/memory/.spawns.jsonl

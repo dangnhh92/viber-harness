@@ -6,7 +6,7 @@ state.md and index.md are generated; never hand-edit them.
 
   viber new <type> "<title>" [--tags a,b] [--status open] [--body "..." | --body-file PATH]
   viber set <id> <status>
-  viber list [--status s] [--type t] [--tag x]
+  viber list [--status s[,s2]] [--type t] [--tag x]
   viber show <id>
   viber fact "<label>" <file> <symbol>   register a fact resolved from source, never stale
   viber state          regenerate state.md and print it
@@ -29,13 +29,16 @@ state.md and index.md are generated; never hand-edit them.
 """
 import json
 import ast
+import contextlib
 import functools
 import hashlib
+import io
 import os
 import re
 import select
 import subprocess
 import sys
+import time
 from datetime import date, datetime
 
 TYPES = ["decision", "task", "issue", "lesson", "milestone", "question", "fact"]
@@ -325,6 +328,24 @@ def _age_tail(r):
     return f"  (last touched {days}d ago)" if days >= STALE_DAYS else ""
 
 
+STATE_RECENT_DAYS = 14
+
+
+def _touched(r):
+    """The later of a record's created and updated stamps; ISO text, so it sorts as time."""
+    return max(r.get("created") or "", r.get("updated") or "")
+
+
+def _recently_touched(r, unknown=True):
+    """True when the record changed within STATE_RECENT_DAYS. `unknown` is the answer for
+    a stamp that does not parse: a blocked item is shown rather than hidden on doubt."""
+    try:
+        age = datetime.now() - datetime.fromisoformat(_touched(r)[:26])
+    except (ValueError, TypeError):  # TypeError: a stamp with a UTC offset
+        return unknown
+    return age.days < STATE_RECENT_DAYS
+
+
 def gen_state(aged=False):
     recs = all_records()
     # A dropped fact is a retired one. Rendering it anyway put a permanent STALE line at
@@ -363,7 +384,13 @@ def gen_state(aged=False):
     if by["doing"]:
         out += ["Doing:"] + [work_line(r) for r in by["doing"]] + [""]
     if by["blocked"]:
-        out += ["Blocked:"] + [work_line(r) for r in by["blocked"]] + [""]
+        # Only recent blocked items open a session. The rest stay one command away: a
+        # list of items untouched for weeks was repeated into every session start.
+        fresh = [r for r in by["blocked"] if _recently_touched(r)]
+        out += ["Blocked:"] + [work_line(r) for r in fresh]
+        if len(fresh) < len(by["blocked"]):
+            out += [f"  {len(by['blocked']) - len(fresh)} older blocked, listed with the recent ones by: viber list --status blocked"]
+        out += [""]
     nxt = by["open"][:3]
     if nxt:
         out += ["Next up (most recently touched):"] + [work_line(r) for r in nxt]
@@ -376,10 +403,22 @@ def gen_state(aged=False):
         if len(signals) > 5:
             out += [f"  ... and {len(signals) - 5} more"]
         out += [""]
-    recent = [r for r in recs
-              if r.get("type") in ("decision", "milestone")][-3:]
-    if recent:
-        out += ["Recent decisions:"] + [line(r) for r in recent] + [""]
+    # all_records() is ordered by id as a string, so "R-998" sorts after "R-2175" and the
+    # last three of that list were never the newest. Order by the time of the last touch.
+    # A dropped decision was retired by its author, so it never counts as recent.
+    decided = [r for r in recs if r.get("type") in ("decision", "milestone")
+               and r.get("status") in ("open", "doing", "done")]
+    recent = sorted((r for r in decided if _recently_touched(r, unknown=False)),
+                    key=_touched, reverse=True)[:3]
+    # The count covers decisions only, because `viber list --type decision` does not list
+    # milestones.
+    more = [r for r in decided if r.get("type") == "decision" and r not in recent]
+    if recent or more:
+        out += ["Recent decisions:"]
+        out += [line(r) for r in recent] or [f"  none in the last {STATE_RECENT_DAYS} days"]
+        if more:
+            out += [f"  {len(more)} more decisions: viber list --type decision --status open,doing,done"]
+        out += [""]
     out += ["Full list: grep .viber/memory/index.md \"/open\"", ""]
     # Environment faults are a per session concern, so they surface here rather than
     # in the per turn check, where they would become noise and get ignored.
@@ -812,7 +851,8 @@ def cmd_list(args):
     opts = parse_opts(args)
     recs = all_records()
     if "status" in opts:
-        recs = [r for r in recs if r.get("status") == opts["status"]]
+        wanted = opts["status"].split(",")
+        recs = [r for r in recs if r.get("status") in wanted]
     if "type" in opts:
         recs = [r for r in recs if r.get("type") == opts["type"]]
     if "tag" in opts:
@@ -1140,7 +1180,154 @@ def stray_runtime():
     return notes
 
 
+# A source file left uncommitted for an hour is work that passed a gate or was abandoned,
+# and either way it exists only on this disk. Younger churn is normal mid-task.
+SOURCE_AGE_NOTE_SECONDS = 3600
+
+
+def _dirty_path(porcelain_line):
+    path = porcelain_line[3:].strip()
+    return path.split(" -> ")[-1].strip('"')
+
+
+def _is_memory_dirt(porcelain_line):
+    # Root-level .viber/ only: a nested <dir>/.viber/ (a template kept in the repo) is source.
+    return _dirty_path(porcelain_line).startswith(".viber/")
+
+
+def _expand_dirs(paths):
+    """Git lists an untracked directory as one entry; its files carry the real ages."""
+    out = []
+    for rel in paths:
+        full = os.path.join(ROOT, rel)
+        if rel.endswith("/") and os.path.isdir(full):
+            for base, _dirs, names in os.walk(full):
+                out.extend(os.path.relpath(os.path.join(base, n), ROOT) for n in names)
+        else:
+            out.append(rel)
+    return out
+
+
+def _oldest_age_seconds(paths):
+    """Age of the oldest path that still exists; a deleted path has no mtime to age."""
+    mtimes = []
+    for rel in paths:
+        try:
+            mtimes.append(os.path.getmtime(os.path.join(ROOT, rel)))
+        except OSError:
+            continue
+    return time.time() - min(mtimes) if mtimes else None
+
+
+def _format_age(seconds):
+    hours = int(seconds // 3600)
+    return f"{hours}h" if hours < 48 else f"{hours // 24}d"
+
+
+# A hook prints the same text into the context on every prompt, and most prompts are
+# machine notifications that change nothing. Each session remembers a hash of what it was
+# last shown per hook, and a repeat prints nothing. Silence is only right while the text
+# is still in context, so SessionStart and `recompact` reset it; every failure path below
+# prints, because a repeated line costs tokens and a missing one costs a fact.
+HOOKCACHE = os.path.join(MEM, ".hookcache")
+HOOKCACHE_KEEP_SECONDS = 7 * 86400
+
+
+def _hook_cache_name(hook, session_id):
+    return hook + "-" + re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:100]
+
+
+def hook_cache_clear(session_id):
+    """Forget what this session was shown, so its next prompt gets the full text again."""
+    tail = _hook_cache_name("", session_id)
+    try:
+        names = os.listdir(HOOKCACHE)
+    except OSError:
+        return
+    for n in names:
+        if n.partition("-")[2] == tail[1:]:
+            try:
+                os.remove(os.path.join(HOOKCACHE, n))
+            except OSError:
+                pass
+
+
+def _hook_cache_store(hook, session_id, digest):
+    try:
+        os.makedirs(HOOKCACHE, exist_ok=True)
+        # The directory ignores itself, so a project needs no .gitignore edit.
+        ignore = os.path.join(HOOKCACHE, ".gitignore")
+        if not os.path.exists(ignore):
+            with open(ignore, "w") as fh:
+                fh.write("*\n")
+        path = os.path.join(HOOKCACHE, _hook_cache_name(hook, session_id))
+        with open(path + ".tmp", "w") as fh:
+            fh.write(digest)
+        os.replace(path + ".tmp", path)
+        cutoff = time.time() - HOOKCACHE_KEEP_SECONDS
+        for n in os.listdir(HOOKCACHE):
+            old = os.path.join(HOOKCACHE, n)
+            if n != ".gitignore" and os.path.getmtime(old) < cutoff:
+                os.remove(old)
+    except OSError:
+        pass  # No cache means the next prompt prints in full: the safe side.
+
+
+def hook_dedup(hook, run):
+    """Run `run(payload)` as the hook `hook`. Print its text unless it equals the text this
+    session was last shown. No session id in the hook JSON (a manual run) means print."""
+    payload = _read_hook_payload()
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
+    if not isinstance(session_id, str) or not session_id:
+        return run(payload)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = run(payload)
+    except BaseException:
+        sys.stdout.write(buf.getvalue())
+        raise
+    text = buf.getvalue()
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    try:
+        with open(os.path.join(HOOKCACHE, _hook_cache_name(hook, session_id))) as fh:
+            seen = fh.read().strip()
+    except OSError:
+        seen = None
+    if seen == digest and payload.get("hook_event_name") != "SessionStart":
+        return code
+    sys.stdout.write(text)
+    _hook_cache_store(hook, session_id, digest)
+    return code
+
+
+# Claude Code loads only the first 200 lines of the auto-memory index and cuts the rest
+# without telling the model, so an index past that loses its newest rules silently.
+MEMORY_INDEX_WARN_LINES = 190
+MEMORY_INDEX_WARN_BYTES = 22000  # Claude Code also cuts the index at about 24.4 KB.
+
+
+def memory_index_warning():
+    """A sentence when this project's auto-memory index nears the load limit, else None."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    path = os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", ROOT), "memory", "MEMORY.md")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None  # No index, nothing to cut.
+    n, size = len(text.splitlines()), len(text.encode("utf-8"))
+    if n <= MEMORY_INDEX_WARN_LINES and size <= MEMORY_INDEX_WARN_BYTES:
+        return None
+    return (f"MEMORY.md is {n} lines and {size / 1024:.1f} KB; Claude Code loads only "
+            "the first 200 lines and about 24.4 KB. Merge entries or move rules into records.")
+
+
 def cmd_check(_args):
+    return hook_dedup("check", _check)
+
+
+def _check(payload):
     """Report what looks unfinished. Only objective signals, never judgment."""
     notes = []
     if env_due():
@@ -1227,9 +1414,19 @@ def cmd_check(_args):
     if dirty and not _git("log", "-1", "--oneline"):
         dirty = []
     if dirty:
-        notes.append(f"{len(dirty)} uncommitted change(s): "
-                     + ", ".join(l[3:] for l in dirty[:5])
-                     + (" ..." if len(dirty) > 5 else ""))
+        src_paths = _expand_dirs([_dirty_path(l) for l in dirty if not _is_memory_dirt(l)])
+        age = _oldest_age_seconds(src_paths)
+        if age is not None and age >= SOURCE_AGE_NOTE_SECONDS:
+            memory_count = sum(1 for l in dirty if _is_memory_dirt(l))
+            notes.append(f"{len(src_paths)} source file(s) uncommitted for "
+                         f"{_format_age(age)}: land what has passed the gate"
+                         + (f" (and {memory_count} memory file(s))" if memory_count else "")
+                         + ". Files: " + ", ".join(src_paths[:5])
+                         + (" ..." if len(src_paths) > 5 else ""))
+        else:
+            notes.append(f"{len(dirty)} uncommitted change(s): "
+                         + ", ".join(l[3:] for l in dirty[:5])
+                         + (" ..." if len(dirty) > 5 else ""))
     # Committed but unpushed work is invisible from both sides: it is not dirty, so no
     # check mentions it, and the owner cannot ask for a push nobody told them was
     # pending. Unlike the in-progress filter above this is not limited to earlier days,
@@ -1239,6 +1436,9 @@ def cmd_check(_args):
     if ahead.isdigit() and int(ahead) > 0:
         notes.append(f"{ahead} commit(s) committed but never pushed. A private remote is "
                      f"not a gate; push them, or say what you are waiting for.")
+    index_warning = memory_index_warning()
+    if index_warning:
+        notes.append(index_warning)
     notes.extend(missing_deps())
     notes.extend(stray_runtime())
     if notes:
@@ -1249,7 +1449,7 @@ def cmd_check(_args):
         rel = _on_demand_files().get("learning")
         if rel:
             try:
-                blocks = _rules_nudges(_read_hook_payload(), [rel])
+                blocks = _rules_nudges(payload, [rel])
             except Exception:
                 blocks = []     # same contract as the guard: a nudge never fails the hook
             for block in blocks:
@@ -1409,6 +1609,9 @@ def cmd_doctor(_args):
           "only what genuinely needs their decision.\n")
 
     broken, risk = check_environment()
+    index_warning = memory_index_warning()
+    if index_warning:
+        risk = risk + [index_warning]
     integrity = check_integrity()
 
     counts = {}
@@ -1517,6 +1720,10 @@ def cmd_doctor(_args):
 
 
 def cmd_state(_args):
+    return hook_dedup("state", _state)
+
+
+def _state(_payload):
     # Both files, because this is the remedy doctor names and the rules point at: "if they
     # look wrong, run viber state". Regenerating only state.md left the one fault it was
     # prescribed for, a stale index.md, alive after being told to run it.
@@ -2527,7 +2734,11 @@ def cmd_graph(args):
                           + ("".join(f"\n      {u}" for u in users) if users else ""))
                 coverage(os.path.basename(target))
                 return 0
-        out = [(a, k) for a, b, k in edges if b == target]
+        # An import is an edge to the imported symbol, never to the file, so a bare file path
+        # answers for the file and for every symbol it declares.
+        sym_prefix = target + "::" if "::" not in target and not target.startswith(("R-", "doc:")) else None
+        out = sorted({(a, k) for a, b, k in edges
+                      if b == target or (sym_prefix and b.startswith(sym_prefix))})
         into = [(b, k) for a, b, k in edges if a == target]
         if target not in nodes and not out and not into:
             print(f"'{target}' is not a node in this graph.")
@@ -3362,7 +3573,8 @@ def parse_routing(text):
         return None, "the prompt has %d ROUTING lines: one ROUTING line only" % len(found)
     answers, wanted = {}, [k for k, _q in ROUTE_QUESTIONS]
     for token in found[0].split():
-        key, sep, value = token.partition("=")
+        # A trailing period or comma is prose punctuation, not a different answer.
+        key, sep, value = token.rstrip(".,;:").partition("=")
         if not sep or key not in wanted or value not in ("y", "n") or key in answers:
             return None, f"the ROUTING line has a bad token `{token}`"
         answers[key] = value == "y"
@@ -3742,6 +3954,12 @@ def _recent_handoffs(limit=5):
 
 
 def cmd_recompact(_args):
+    # After a compaction the earlier hook text is gone from context, so the next prompt
+    # must print every hook in full again.
+    payload = _read_hook_payload()
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
+    if isinstance(session_id, str) and session_id:
+        hook_cache_clear(session_id)
     rows = read_on_demand_rows()
     reports = _recent_handoffs()
     if not rows and not reports:

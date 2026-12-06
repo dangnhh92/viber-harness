@@ -44,7 +44,7 @@ No fixed pipeline: reality inserts corrections between any two steps. Run one lo
 5. **Audit what comes back.** Do not trust the `HANDOFF:`. Re-verify the riskiest claims yourself. A "met" that fails re-checking makes the whole report suspect.
 6. **Accept or send back.** Incomplete or unverified goes back, never papered over. What you accept, you own. Rework goes to the **same** agent, which still holds its reading.
 
-**Parallel agents get disjoint file scopes, scratch paths included** (prefix scratch names with the agent's label). They run no project-wide build, lint or test; each proves only its own change, and you run, once, the tests covering what the union touches (its callers, screens and locales) after all have landed; a full suite or every-locale capture only when the change is app-wide (a shared font, theme or string table) or the owner asks.
+**Parallel agents get disjoint file scopes, scratch paths included** (prefix scratch names with the agent's label). They run no project-wide build, lint or test; each proves only its own change, and you run, once, the tests covering what the union touches (its callers, screens and locales) after all have landed; a full suite or every-locale capture only when the change is app-wide (a shared font, theme or string table) or the owner asks. An agent's worktree is removed (`git worktree remove`, branch kept) in the same step its work is merged or dropped; Claude Code removes only unchanged ones, so a worktree with leftover edits otherwise stays forever.
 
 ## 3. Which agent, on which model
 
@@ -167,7 +167,7 @@ Scope-claim evidence, `unresolved` handling, finding records and **the review ga
 - **Goals, not gestures.** Every task becomes something verifiable: a test that fails then passes (logic no screen shows), a clean command, a capture that shows it (anything visible).
 - **A logic guard nobody has tested is not a guard.** Show a check on logic fail on a deliberately broken input before trusting it.
 - **Looks are judged by eye, not by test.** How something looks or reads (art, colour, layout, copy, geometry, placement, motion, rendering) is checked by the orchestrator opening the rendered screenshot itself. Tests guard only that it builds and renders. Never encode a look as a numeric test or gate, and never break one on purpose to prove it.
-- **The party measured never owns the measurement.** A builder may propose a threshold with its observed value; it is ratified elsewhere. A wrong bar stays red with its reason recorded, never set to the value just measured.
+- **The party measured never owns the measurement.** A builder may propose a threshold with its observed value; it is ratified elsewhere. A wrong bar stays red with its reason recorded, never set to the value just measured. This covers logic and correctness bars only: a number that measures a look (motion, pose, geometry, clipping, placement) is printed beside its capture and never blocks a merge or a push, and an existing look gate is demoted to report-only.
 - **"0 failed" measures correctness, never completeness.** Say which you have.
 - **Checkpoint each material step.** Silent when it passes, one line when it does not.
 
